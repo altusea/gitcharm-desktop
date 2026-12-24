@@ -473,9 +473,23 @@ impl GitCharmApp {
             );
         }
 
+        let undo_available = self.busy.is_none()
+            && self.status.state.is_none()
+            && self.status.is_clean()
+            && self.undo_plan.is_some();
+
         header = header.child(div().flex_1());
         header =
             header
+                .child(
+                    btn("header-undo", "Undo", BtnKind::Secondary)
+                        .when(undo_available, |b| {
+                            b.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.prompt_undo_last(window, cx)
+                            }))
+                        })
+                        .when(!undo_available, |b| b.opacity(0.45)),
+                )
                 .child(
                     btn("header-fetch", "Fetch", BtnKind::Secondary)
                         .when(self.busy.is_none(), |b| {
@@ -1868,6 +1882,18 @@ fn diff_file_header(f: &FileDiff, index: usize) -> AnyElement {
                 .child(format!("−{}", f.deletions)),
         )
         .into_any_element()
+}
+
+fn reflog_action_colors(action: &str) -> (u32, u32) {
+    match action {
+        "commit" => (theme::GREEN_BG, theme::GREEN),
+        "rebase" => (theme::BLUE_BG, theme::BLUE),
+        "reset" => (theme::YELLOW_BG, theme::YELLOW),
+        "checkout" => (0x1D3B40, theme::CYAN),
+        "merge" => (0x332744, theme::PURPLE),
+        "cherry-pick" | "revert" => (0x332744, theme::ORANGE),
+        _ => (theme::BG_HOVER, theme::TEXT_MUTED),
+    }
 }
 
 fn ref_chip(label: &str, remote: bool, tag: bool) -> AnyElement {
@@ -4014,10 +4040,207 @@ impl GitCharmApp {
         Some(overlay.into_any_element())
     }
 
+    fn render_reflog_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let entries = self.reflog.clone();
+        let busy = self.busy.is_some();
+        let state_active = self.status.state.is_some();
+        let clean = self.status.is_clean();
+        let head_oid = self.status.head_oid.clone();
+        let plan = self.undo_plan.clone();
+        let can_history = !busy && !state_active && clean;
+        let can_undo = can_history && plan.is_some();
+        let undo_label = plan
+            .as_ref()
+            .map(|p| p.title())
+            .unwrap_or_else(|| "Undo last operation".into());
+
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for (i, entry) in entries.iter().enumerate() {
+            let is_current = i == 0;
+            let (action_bg, action_fg) = reflog_action_colors(&entry.action);
+            let can_restore = can_history && !is_current && entry.oid != head_oid;
+            let oid = entry.oid.clone();
+            let short = entry.short.clone();
+            let message = entry.message.clone();
+            let mut restore =
+                btn_small(format!("reflog-restore-{i}"), "Restore", BtnKind::Secondary);
+            if can_restore {
+                restore = restore.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.prompt_restore_reflog(
+                        oid.clone(),
+                        short.clone(),
+                        message.clone(),
+                        window,
+                        cx,
+                    )
+                }));
+            } else {
+                restore = restore.opacity(0.35);
+            }
+
+            let mut row = div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .h(px(34.))
+                .flex_shrink_0()
+                .px(px(12.))
+                .bg(rgb(if is_current {
+                    theme::BG_SELECTED_SOFT
+                } else {
+                    theme::BG_PANEL
+                }))
+                .border_b_1()
+                .border_color(rgb(theme::BORDER_SOFT))
+                .child(
+                    div()
+                        .w(px(58.))
+                        .font_family("Menlo")
+                        .text_size(px(10.))
+                        .text_color(rgb(if is_current {
+                            theme::ACCENT
+                        } else {
+                            theme::TEXT_DIM
+                        }))
+                        .child(entry.selector.clone()),
+                )
+                .child(chip(entry.action.clone(), action_bg, action_fg))
+                .child(
+                    div()
+                        .w(px(62.))
+                        .font_family("Menlo")
+                        .text_size(px(10.5))
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child(entry.short.clone()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(11.5))
+                        .text_color(rgb(theme::TEXT))
+                        .child(entry.message.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(rgb(theme::TEXT_DIM))
+                        .whitespace_nowrap()
+                        .child(pretty_date(&entry.date)),
+                );
+            if is_current {
+                row = row.child(chip("current", theme::ACCENT_SOFT, 0xFFFFFF));
+            }
+            rows.push(row.child(restore).into_any_element());
+        }
+
+        let mut content = div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::BG_APP))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(14.))
+                    .pt(px(12.))
+                    .pb(px(10.))
+                    .border_b_1()
+                    .border_color(rgb(theme::BORDER_SOFT))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Reflog"),
+                            )
+                            .child(chip(
+                                format!("{} entries", entries.len()),
+                                theme::BG_HOVER,
+                                theme::TEXT_MUTED,
+                            ))
+                            .child(div().flex_1())
+                            .child(
+                                btn("reflog-undo", undo_label, BtnKind::Primary)
+                                    .when(can_undo, |b| {
+                                        b.on_click(cx.listener(
+                                            |this, _: &ClickEvent, window, cx| {
+                                                this.prompt_undo_last(window, cx)
+                                            },
+                                        ))
+                                    })
+                                    .when(!can_undo, |b| b.opacity(0.45)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .whitespace_normal()
+                            .child("Every move of HEAD is recorded here. Undo returns to the tip before the last operation — for a rebase, the commit before the whole rebase started, never an intermediate commit. Restore uses git reset --hard and requires a clean working tree."),
+                    )
+                    .when(!can_history && !entries.is_empty(), |s| {
+                        s.child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(rgb(theme::YELLOW))
+                                .child(if busy {
+                                    "Wait for the running operation to finish to undo or restore."
+                                } else if state_active {
+                                    "Finish or abort the in-progress operation to undo or restore."
+                                } else {
+                                    "Commit or stash local changes to undo or restore."
+                                }),
+                        )
+                    }),
+            );
+        if entries.is_empty() {
+            content = content.child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.))
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_size(px(12.))
+                    .child(div().text_size(px(22.)).child("↺"))
+                    .child("No reflog entries yet — make a commit or switch branches."),
+            );
+        } else {
+            content = content.child(
+                div()
+                    .id("reflog-list")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(rows),
+            );
+        }
+        content.into_any_element()
+    }
+
     fn render_current_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
         match self.tab {
             Tab::Changes => self.render_changes_view(cx),
             Tab::Log => self.render_log_view(cx),
+            Tab::Reflog => self.render_reflog_view(cx),
             Tab::Branches => self.render_branches_view(cx),
             Tab::Stash => self.render_stash_view(cx),
             Tab::PullRequests => self.render_pr_view(cx),

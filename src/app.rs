@@ -8,8 +8,8 @@ use gpui::*;
 
 use crate::diff::{FileDiff, parse_unified_diff, synthesize_text, synthesize_untracked};
 use crate::git::{
-    self, BranchInfo, CommitDetails, GResult, LogCommit, PullRequestInfo, RepoStatus, StashInfo,
-    TagInfo,
+    self, BranchInfo, CommitDetails, GResult, LogCommit, PullRequestInfo, ReflogEntry, RepoStatus,
+    StashInfo, TagInfo,
 };
 use crate::state::{self, PersistedState};
 use crate::text_input::TextInput;
@@ -59,6 +59,7 @@ pub(crate) enum PaletteCmd {
     UnstageAll,
     NewBranch,
     Stash,
+    UndoLast,
     OpenRepo,
     Quit,
 }
@@ -68,6 +69,7 @@ impl PaletteCmd {
         match self {
             PaletteCmd::GoTab(Tab::Changes) => "Go to: Changes",
             PaletteCmd::GoTab(Tab::Log) => "Go to: Log",
+            PaletteCmd::GoTab(Tab::Reflog) => "Go to: Reflog",
             PaletteCmd::GoTab(Tab::Branches) => "Go to: Branches",
             PaletteCmd::GoTab(Tab::Stash) => "Go to: Stash",
             PaletteCmd::GoTab(Tab::PullRequests) => "Go to: Pull Requests",
@@ -81,6 +83,7 @@ impl PaletteCmd {
             PaletteCmd::UnstageAll => "Unstage all changes",
             PaletteCmd::NewBranch => "Create new branch…",
             PaletteCmd::Stash => "Stash changes…",
+            PaletteCmd::UndoLast => "Undo last operation (reflog)",
             PaletteCmd::OpenRepo => "Open repository…",
             PaletteCmd::Quit => "Quit GitCharm",
         }
@@ -91,6 +94,7 @@ impl PaletteCmd {
 pub(crate) enum Tab {
     Changes,
     Log,
+    Reflog,
     Branches,
     Stash,
     PullRequests,
@@ -98,9 +102,10 @@ pub(crate) enum Tab {
 }
 
 impl Tab {
-    pub(crate) const ALL: [Tab; 6] = [
+    pub(crate) const ALL: [Tab; 7] = [
         Tab::Changes,
         Tab::Log,
+        Tab::Reflog,
         Tab::Branches,
         Tab::Stash,
         Tab::PullRequests,
@@ -111,6 +116,7 @@ impl Tab {
         match self {
             Tab::Changes => "Changes",
             Tab::Log => "Log",
+            Tab::Reflog => "Reflog",
             Tab::Branches => "Branches",
             Tab::Stash => "Stash",
             Tab::PullRequests => "Pull Requests",
@@ -122,6 +128,7 @@ impl Tab {
         match self {
             Tab::Changes => "◆",
             Tab::Log => "≡",
+            Tab::Reflog => "↺",
             Tab::Branches => "⑂",
             Tab::Stash => "▣",
             Tab::PullRequests => "⇄",
@@ -238,6 +245,8 @@ pub struct GitCharmApp {
     pub(crate) remote_branches: Vec<BranchInfo>,
     pub(crate) log: Vec<LogCommit>,
     pub(crate) graph: Vec<GraphRow>,
+    pub(crate) reflog: Vec<ReflogEntry>,
+    pub(crate) undo_plan: Option<git::UndoPlan>,
     pub(crate) tags: Vec<TagInfo>,
     pub(crate) stashes: Vec<StashInfo>,
     pub(crate) remotes: Vec<git::RemoteInfo>,
@@ -283,6 +292,8 @@ impl GitCharmApp {
             remote_branches: Vec::new(),
             log: Vec::new(),
             graph: Vec::new(),
+            reflog: Vec::new(),
+            undo_plan: None,
             tags: Vec::new(),
             stashes: Vec::new(),
             remotes: Vec::new(),
@@ -427,6 +438,8 @@ impl GitCharmApp {
         self.remote_branches.clear();
         self.log.clear();
         self.graph.clear();
+        self.reflog.clear();
+        self.undo_plan = None;
         self.tags.clear();
         self.stashes.clear();
         self.remotes.clear();
@@ -470,6 +483,10 @@ impl GitCharmApp {
                 self.graph.clear();
             }
         }
+        let mut reflog = git::load_reflog(&root, 2000).unwrap_or_default();
+        self.undo_plan = git::last_undo_plan(&reflog);
+        reflog.truncate(300);
+        self.reflog = reflog;
         self.tags = git::load_tags(&root).unwrap_or_default();
         self.stashes = git::load_stashes(&root).unwrap_or_default();
         self.remotes = git::load_remotes(&root).unwrap_or_default();
@@ -1400,6 +1417,121 @@ impl GitCharmApp {
         );
     }
 
+    // ---------------------------------------------------------------------
+    // Reflog undo
+    // ---------------------------------------------------------------------
+
+    fn history_change_ready(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.busy.is_some() {
+            self.show_toast("Wait for the current operation to finish first.", true, cx);
+            return false;
+        }
+        if self.status.state.is_some() {
+            self.show_toast(
+                "Finish or abort the current operation before changing history.",
+                true,
+                cx,
+            );
+            return false;
+        }
+        if !self.status.is_clean() {
+            self.show_toast(
+                "Commit or stash your local changes before changing history.",
+                true,
+                cx,
+            );
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn prompt_undo_last(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.history_change_ready(cx) {
+            return;
+        }
+        let Some(plan) = self.undo_plan.clone() else {
+            self.show_toast("There is no previous operation to undo.", true, cx);
+            return;
+        };
+        let detail = if let Some(from) = plan.previous_ref.as_deref() {
+            format!("HEAD will switch back to “{from}”. Uncommitted changes are not allowed.")
+        } else if plan.operation == "rebase" {
+            format!(
+                "The branch will return to its pre-rebase tip {} ({}). The rebased commits stay reachable from the reflog.",
+                plan.target_short, plan.target_message
+            )
+        } else {
+            format!(
+                "The current branch and working tree will be reset to {} ({}). The previous tip stays reachable from the reflog.",
+                plan.target_short, plan.target_message
+            )
+        };
+        let rx = window.prompt(
+            PromptLevel::Warning,
+            &plan.title(),
+            Some(detail.as_str()),
+            &["Undo", "Cancel"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let Ok(0) = rx.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                let Some(root) = this.active_root() else {
+                    return;
+                };
+                this.run_op(
+                    cx,
+                    "Undoing last operation…",
+                    move || git::undo_last_operation(&root),
+                    OpPost::None,
+                );
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn prompt_restore_reflog(
+        &mut self,
+        oid: String,
+        short: String,
+        message: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.history_change_ready(cx) {
+            return;
+        }
+        if self.status.head_oid == oid {
+            self.show_toast("HEAD is already at that reflog entry.", false, cx);
+            return;
+        }
+        let detail = format!(
+            "The current branch and working tree will be reset with git reset --hard to {short}.\nReflog entry: {message}\nThe current tip stays reachable from the reflog."
+        );
+        let rx = window.prompt(
+            PromptLevel::Warning,
+            &format!("Restore HEAD to {short}?"),
+            Some(detail.as_str()),
+            &["Restore", "Cancel"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let Ok(0) = rx.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                let Some(root) = this.active_root() else {
+                    return;
+                };
+                this.run_op(
+                    cx,
+                    format!("Restoring {short}…"),
+                    move || git::restore_reflog(&root, &oid),
+                    OpPost::None,
+                );
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn confirm_modal(&mut self, cx: &mut Context<Self>) {
         let Some(modal) = self.modal.take() else {
             return;
@@ -1836,6 +1968,7 @@ impl GitCharmApp {
         vec![
             PaletteCmd::GoTab(Tab::Changes),
             PaletteCmd::GoTab(Tab::Log),
+            PaletteCmd::GoTab(Tab::Reflog),
             PaletteCmd::GoTab(Tab::Branches),
             PaletteCmd::GoTab(Tab::Stash),
             PaletteCmd::GoTab(Tab::PullRequests),
@@ -1849,6 +1982,7 @@ impl GitCharmApp {
             PaletteCmd::Sync,
             PaletteCmd::NewBranch,
             PaletteCmd::Stash,
+            PaletteCmd::UndoLast,
             PaletteCmd::OpenRepo,
             PaletteCmd::Quit,
         ]
@@ -1887,6 +2021,7 @@ impl GitCharmApp {
             PaletteCmd::UnstageAll => self.unstage_all(cx),
             PaletteCmd::NewBranch => self.open_new_branch_modal(None, window, cx),
             PaletteCmd::Stash => self.open_stash_modal(window, cx),
+            PaletteCmd::UndoLast => self.prompt_undo_last(window, cx),
             PaletteCmd::OpenRepo => self.prompt_open_repo(cx),
             PaletteCmd::Quit => cx.quit(),
         }

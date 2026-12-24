@@ -13,6 +13,7 @@ fn parse_tab(s: &str) -> Option<Tab> {
     match s.to_lowercase().as_str() {
         "changes" => Some(Tab::Changes),
         "log" => Some(Tab::Log),
+        "reflog" => Some(Tab::Reflog),
         "branches" => Some(Tab::Branches),
         "stash" => Some(Tab::Stash),
         "prs" | "pullrequests" => Some(Tab::PullRequests),
@@ -101,7 +102,7 @@ pub fn main() {
     }
     if args.len() < 2 {
         eprintln!(
-            "usage: gitcharm-screenshot <repository> <output.png> [changes|log|branches|stash|prs|settings|rebase] [width] [height]"
+            "usage: gitcharm-screenshot <repository> <output.png> [changes|log|reflog|branches|stash|prs|settings|rebase] [width] [height]"
         );
         std::process::exit(2);
     }

@@ -8,6 +8,8 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use chrono::{DateTime, Utc};
+
 pub type GResult<T> = Result<T, String>;
 
 #[derive(Clone, Debug, Default)]
@@ -155,6 +157,45 @@ pub struct StashInfo {
     pub oid: String,
     pub message: String,
     pub date: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReflogEntry {
+    /// Position in the current HEAD reflog, e.g. `HEAD@{0}`.
+    pub selector: String,
+    pub oid: String,
+    pub short: String,
+    /// Parsed operation name such as `commit`, `rebase`, `reset` or `checkout`.
+    pub action: String,
+    /// Full reflog message, e.g. `commit: fix parser`.
+    pub message: String,
+    /// ISO-8601 timestamp of the reflog entry.
+    pub date: String,
+    pub timestamp: i64,
+}
+
+/// What "Undo last operation" will do, derived purely from the reflog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UndoPlan {
+    /// Operation being undone: `rebase`, `commit`, `checkout`, ...
+    pub operation: String,
+    /// Commit HEAD (or the previous ref) should return to.
+    pub target_oid: String,
+    pub target_short: String,
+    pub target_message: String,
+    /// For `checkout`, the ref/commit HEAD moved away from. Undoing a branch
+    /// switch must switch back instead of resetting the new branch.
+    pub previous_ref: Option<String>,
+}
+
+impl UndoPlan {
+    pub fn is_checkout(&self) -> bool {
+        self.previous_ref.is_some()
+    }
+
+    pub fn title(&self) -> String {
+        format!("Undo last {}", self.operation)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -367,15 +408,16 @@ pub fn load_status(root: &Path) -> GResult<RepoStatus> {
             }
             continue;
         }
-        let mut fields = rec.splitn(9, ' ');
-        let kind = fields.next().unwrap_or("");
+        let kind = rec.split(' ').next().unwrap_or("");
         match kind {
             "1" => {
-                let xy = fields.next().unwrap_or("..");
-                for _ in 0..6 {
-                    fields.next();
+                // 1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>
+                let fields: Vec<&str> = rec.splitn(9, ' ').collect();
+                if fields.len() < 9 {
+                    continue;
                 }
-                let path = fields.next().unwrap_or("").to_string();
+                let xy = fields[1];
+                let path = fields[8].to_string();
                 let mut chars = xy.chars();
                 let x = chars.next().unwrap_or('.');
                 let y = chars.next().unwrap_or('.');
@@ -397,13 +439,13 @@ pub fn load_status(root: &Path) -> GResult<RepoStatus> {
                 }
             }
             "2" => {
-                let xy = fields.next().unwrap_or("..");
-                for _ in 0..6 {
-                    fields.next();
+                // 2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>\0<origPath>\0
+                let fields: Vec<&str> = rec.splitn(10, ' ').collect();
+                if fields.len() < 10 {
+                    continue;
                 }
-                // The 9th field is the combined rename score token, the 10th the path.
-                let _score = fields.next();
-                let path = fields.next().unwrap_or("").to_string();
+                let xy = fields[1];
+                let path = fields[9].to_string();
                 let orig = records.next().unwrap_or("").to_string();
                 let orig_path = if orig.is_empty() { None } else { Some(orig) };
                 let mut chars = xy.chars();
@@ -427,11 +469,16 @@ pub fn load_status(root: &Path) -> GResult<RepoStatus> {
                 }
             }
             "u" => {
-                let xy = fields.next().unwrap_or("UU");
-                for _ in 0..8 {
-                    fields.next();
+                // u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>
+                let fields: Vec<&str> = rec.splitn(11, ' ').collect();
+                if fields.len() < 11 {
+                    continue;
                 }
-                let path = fields.next().unwrap_or("").to_string();
+                let xy = fields[1];
+                let path = fields[10].to_string();
+                if path.is_empty() {
+                    continue;
+                }
                 st.conflicts.push(FileChange {
                     path,
                     orig_path: None,
@@ -440,7 +487,7 @@ pub fn load_status(root: &Path) -> GResult<RepoStatus> {
                 });
             }
             "?" => {
-                // rec starts with "? " — re-split because the path may contain spaces.
+                // rec starts with "? " — the rest is the full path.
                 let path = rec.get(2..).unwrap_or("").to_string();
                 st.unstaged.push(FileChange {
                     path,
@@ -1263,6 +1310,259 @@ pub fn list_pull_requests(root: &Path) -> GResult<Vec<PullRequestInfo>> {
 }
 
 // ---------------------------------------------------------------------------
+// Reflog undo
+// ---------------------------------------------------------------------------
+
+fn reflog_action(message: &str) -> String {
+    let head = message.split(':').next().unwrap_or(message).trim();
+    let base = head.split(" (").next().unwrap_or(head).trim();
+    match base {
+        "commit" => "commit",
+        "rebase" => "rebase",
+        "reset" => "reset",
+        "checkout" => "checkout",
+        "merge" => "merge",
+        "cherry-pick" => "cherry-pick",
+        "revert" => "revert",
+        "pull" => "pull",
+        "clone" => "clone",
+        "am" => "am",
+        "branch" => "branch",
+        other if other.is_empty() => "head",
+        other => other,
+    }
+    .to_string()
+}
+
+fn format_reflog_time(timestamp: i64) -> String {
+    if timestamp <= 0 {
+        return String::new();
+    }
+    DateTime::<Utc>::from_timestamp(timestamp, 0)
+        .map(|dt| dt.to_rfc3339())
+        .unwrap_or_default()
+}
+
+fn parse_reflog_records(out: &str) -> Vec<ReflogEntry> {
+    let mut entries = Vec::new();
+    for rec in out.split('\x1e') {
+        let rec = rec.trim_start_matches(['\n', '\r']);
+        if rec.trim().is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = rec.split('\x1f').collect();
+        if f.len() < 4 {
+            continue;
+        }
+        let oid = f[0].trim();
+        let short = f[1].trim();
+        if oid.is_empty() {
+            continue;
+        }
+        let date_field = f[2].trim();
+        let timestamp = date_field
+            .split_once("@{")
+            .and_then(|(_, rest)| rest.strip_suffix('}'))
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0);
+        let message = f[3].trim().to_string();
+        let index = entries.len();
+        entries.push(ReflogEntry {
+            selector: format!("HEAD@{{{index}}}"),
+            oid: oid.to_string(),
+            short: short.to_string(),
+            action: reflog_action(&message),
+            message,
+            date: format_reflog_time(timestamp),
+            timestamp,
+        });
+    }
+    entries
+}
+
+/// Load the most recent entries from the HEAD reflog, newest first.
+pub fn load_reflog(root: &Path, limit: usize) -> GResult<Vec<ReflogEntry>> {
+    if !head_exists(root) {
+        return Ok(Vec::new());
+    }
+    let fmt = "%H%x1f%h%x1f%gd%x1f%gs%x1e";
+    let count = format!("-n{}", limit.max(1));
+    let out = git_stdout(
+        root,
+        &[
+            "log",
+            "-g",
+            &count,
+            "--date=unix",
+            &format!("--format={fmt}"),
+            "HEAD",
+        ],
+    )?;
+    Ok(parse_reflog_records(&out))
+}
+
+fn checkout_origin(message: &str) -> Option<String> {
+    let rest = message.strip_prefix("checkout: moving from ")?;
+    let (from, _to) = rest.split_once(" to ")?;
+    let from = from.trim();
+    if from.is_empty() {
+        None
+    } else {
+        Some(from.to_string())
+    }
+}
+
+/// Compute the target of "Undo last operation" from a newest-first reflog.
+///
+/// A rebase writes many reflog entries (`rebase (start)`, picks/squashes,
+/// `exec` amendments, `rebase (finish)`). Undoing it must return to the commit
+/// recorded immediately before `rebase (start)`, not to `HEAD@{1}` (which is
+/// an intermediate rebased commit). Other single-step operations return to
+/// `HEAD@{1}`. Undoing a checkout switches back to the previous ref instead of
+/// moving the newly checked-out branch.
+pub fn last_undo_plan(entries: &[ReflogEntry]) -> Option<UndoPlan> {
+    let top = entries.first()?;
+    let previous = entries.get(1)?;
+    if top.action == "rebase" {
+        if top.message.starts_with("rebase (abort)") {
+            // Aborting already returned to the pre-rebase branch. Rewinding to
+            // an intermediate pick via reset would not undo the abort.
+            return None;
+        }
+        let start = entries
+            .iter()
+            .position(|e| e.message.starts_with("rebase (start):"))?;
+        let target = entries.get(start + 1)?;
+        return Some(UndoPlan {
+            operation: "rebase".into(),
+            target_oid: target.oid.clone(),
+            target_short: target.short.clone(),
+            target_message: target.message.clone(),
+            previous_ref: None,
+        });
+    }
+    if let Some(from) = checkout_origin(&top.message) {
+        return Some(UndoPlan {
+            operation: "checkout".into(),
+            target_oid: previous.oid.clone(),
+            target_short: previous.short.clone(),
+            target_message: previous.message.clone(),
+            previous_ref: Some(from),
+        });
+    }
+    Some(UndoPlan {
+        operation: top.action.clone(),
+        target_oid: previous.oid.clone(),
+        target_short: previous.short.clone(),
+        target_message: previous.message.clone(),
+        previous_ref: None,
+    })
+}
+
+fn ensure_history_ready(root: &Path) -> GResult<()> {
+    if let Some(state) = detect_state(root) {
+        return Err(format!(
+            "Finish or abort the current {state} operation before changing history."
+        ));
+    }
+    let st = load_status(root)?;
+    if st.initial {
+        return Err("There are no commits yet.".into());
+    }
+    if !st.is_clean() {
+        return Err("Commit or stash your local changes before changing history.".into());
+    }
+    Ok(())
+}
+
+fn resolve_commit(root: &Path, rev: &str) -> GResult<String> {
+    let spec = format!("{rev}^{{commit}}");
+    git_stdout(root, &["rev-parse", "--verify", &spec])
+}
+
+fn local_branch_exists(root: &Path, name: &str) -> bool {
+    run_git(
+        root,
+        &[
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{name}"),
+        ],
+    )
+    .map(|out| out.status.success())
+    .unwrap_or(false)
+}
+
+fn commit_subject(root: &Path, oid: &str) -> String {
+    git_stdout(root, &["log", "-1", "--format=%s", oid]).unwrap_or_default()
+}
+
+fn short_oid(oid: &str) -> String {
+    oid.chars().take(7).collect()
+}
+
+/// Reset the current branch (or detached HEAD) to an arbitrary reflog commit.
+pub fn restore_reflog(root: &Path, oid: &str) -> GResult<String> {
+    ensure_history_ready(root)?;
+    let st = load_status(root)?;
+    let full = resolve_commit(root, oid)?;
+    if st.head_oid == full {
+        return Ok("HEAD is already at that reflog entry".into());
+    }
+    git_stdout(root, &["reset", "--hard", &full])?;
+    let dest = if st.detached {
+        "HEAD".to_string()
+    } else {
+        st.branch.clone()
+    };
+    Ok(format!(
+        "Restored {dest} to {} — {}",
+        short_oid(&full),
+        commit_subject(root, &full)
+    ))
+}
+
+/// Undo the most recent HEAD-moving operation using the reflog.
+pub fn undo_last_operation(root: &Path) -> GResult<String> {
+    ensure_history_ready(root)?;
+    let st = load_status(root)?;
+    let entries = load_reflog(root, 2000)?;
+    let plan = last_undo_plan(&entries)
+        .ok_or_else(|| "There is no previous operation to undo.".to_string())?;
+
+    if let Some(from) = plan.previous_ref.as_deref() {
+        if local_branch_exists(root, from) {
+            git_stdout(root, &["switch", "--", from])?;
+            return Ok(format!("Switched back to branch {from}"));
+        }
+        let target = resolve_commit(root, &plan.target_oid)?;
+        git_stdout(root, &["checkout", "--detach", &target])?;
+        return Ok(format!(
+            "Switched back to detached HEAD at {}",
+            short_oid(&target)
+        ));
+    }
+
+    let target = resolve_commit(root, &plan.target_oid)?;
+    if st.head_oid == target {
+        return Ok("Already at the previous state".into());
+    }
+    git_stdout(root, &["reset", "--hard", &target])?;
+    let dest = if st.detached {
+        "HEAD".to_string()
+    } else {
+        st.branch.clone()
+    };
+    Ok(format!(
+        "Undid last {} — restored {dest} to {} ({})",
+        plan.operation,
+        short_oid(&target),
+        commit_subject(root, &target)
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // Interactive rebase planning
 // ---------------------------------------------------------------------------
 
@@ -1301,6 +1601,23 @@ pub fn commits_after(root: &Path, base: &str) -> GResult<Vec<LogCommit>> {
     Ok(parse_log_records(&out))
 }
 
+/// Encode a commit message for `printf '%b'`: backslash escapes become
+/// printable, and the result ends with exactly one newline.
+fn printf_b_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(ch),
+        }
+    }
+    out.push_str("\\n");
+    out
+}
+
 fn shell_quote(s: &str) -> String {
     let mut out = String::from("'");
     for ch in s.chars() {
@@ -1318,14 +1635,58 @@ fn shell_quote(s: &str) -> String {
 ///
 /// A tiny `GIT_SEQUENCE_EDITOR` script copies our prepared todo file into the
 /// file Git passes to it. `GIT_EDITOR=true` accepts Git's default combined
-/// messages for squash; reword messages are written to files and applied by
-/// `exec git commit --amend -F <file>` todo lines, so no editing session is
-/// needed.
+/// messages for squash. Reword steps use a self-contained one-line
+/// `exec printf ... | git commit --amend -F -` todo entry, so no editing
+/// session is needed and Git may safely pause for conflicts or `edit`.
 pub fn rebase_interactive(
     root: &Path,
     base: &str,
     steps: &[(String, RebaseStep)],
 ) -> GResult<String> {
+    ensure_history_ready(root)?;
+    if steps.is_empty() {
+        return Err("The rebase plan has no commits.".into());
+    }
+    let range = commits_after(root, base)?;
+    if range.is_empty() {
+        return Err("There are no commits after the selected base.".into());
+    }
+    if range.iter().any(|c| c.parents.len() > 1) {
+        return Err(
+            "The range contains merge commits. Interactive rebase supports linear history only."
+                .into(),
+        );
+    }
+    let range_oids: Vec<&str> = range.iter().map(|c| c.oid.as_str()).collect();
+    let mut seen = Vec::with_capacity(steps.len());
+    for (oid, step) in steps {
+        if !range_oids.contains(&oid.as_str()) {
+            return Err(format!(
+                "Commit {oid} is not part of the selected rebase range."
+            ));
+        }
+        if seen.contains(&oid.as_str()) {
+            return Err(format!(
+                "Commit {oid} appears more than once in the rebase plan."
+            ));
+        }
+        seen.push(oid.as_str());
+        if let RebaseStep::Reword(Some(message)) = step {
+            if message.trim().is_empty() {
+                return Err("A reword step has an empty commit message.".into());
+            }
+        }
+    }
+    if matches!(
+        steps
+            .iter()
+            .find(|(_, step)| !matches!(step, RebaseStep::Drop))
+            .map(|(_, step)| step),
+        Some(RebaseStep::Squash | RebaseStep::Fixup)
+    ) {
+        return Err("Squash and fixup cannot be the first kept commit in a rebase plan.".into());
+    }
+
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -1343,15 +1704,27 @@ pub fn rebase_interactive(
             RebaseStep::Squash => todo.push_str(&format!("squash {oid}\n")),
             RebaseStep::Fixup => todo.push_str(&format!("fixup {oid}\n")),
             RebaseStep::Reword(message) => {
-                todo.push_str(&format!("pick {oid}\n"));
                 if let Some(message) = message {
-                    let msg_path = dir.join(format!("message-{i}.txt"));
-                    std::fs::write(&msg_path, message)
-                        .map_err(|e| format!("Could not write reword message: {e}"))?;
+                    // Remember the pre-pick tip inside Git's own rebase state
+                    // directory so the guard also survives conflicts/continues.
+                    // A pick that becomes empty is dropped by Git; amending in
+                    // that case would rewrite the previous commit instead.
+                    let before = format!("rebase-merge/gitcharm-reword-{i}.before");
                     todo.push_str(&format!(
-                        "exec git commit --amend -F {}\n",
-                        shell_quote(&msg_path.to_string_lossy())
+                        "exec git rev-parse HEAD > \"$(git rev-parse --git-dir)/{before}\"\n"
                     ));
+                    todo.push_str(&format!("pick {oid}\n"));
+                    // The todo parser is line-oriented, so the message must not
+                    // contain literal newlines. `printf %b` decodes our escaped
+                    // copy at execution time and keeps the todo self-contained
+                    // (important when Git pauses for a conflict or `edit`).
+                    let encoded = printf_b_encode(message);
+                    todo.push_str(&format!(
+                        "exec test \"$(git rev-parse HEAD)\" = \"$(cat \"$(git rev-parse --git-dir)/{before}\")\" || printf '%b' {} | git commit --amend -F - >/dev/null\n",
+                        shell_quote(&encoded)
+                    ));
+                } else {
+                    todo.push_str(&format!("pick {oid}\n"));
                 }
             }
         }
@@ -1376,13 +1749,25 @@ pub fn rebase_interactive(
     let out = cmd
         .output()
         .map_err(|e| format!("Could not run git rebase: {e}"))?;
+    let _ = std::fs::remove_dir_all(&dir);
     if out.status.success() {
-        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let _ = std::fs::remove_dir_all(&dir);
-        Ok(if text.is_empty() {
+        if detect_state(root).as_deref() == Some("REBASING") {
+            return Ok("Rebase stopped for edit — amend the commit, then click Continue.".into());
+        }
+        let stdout_text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let stderr_text = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let success = stderr_text
+            .split(['\n', '\r'])
+            .rev()
+            .find(|line| line.contains("Successfully rebased"))
+            .map(str::trim)
+            .map(str::to_string);
+        Ok(if let Some(line) = success {
+            line
+        } else if stdout_text.is_empty() {
             "Rebase completed".into()
         } else {
-            text
+            stdout_text
         })
     } else {
         Err(error_from_output(&out))
@@ -1548,6 +1933,7 @@ mod tests {
         let st = load_status(&root).unwrap();
         assert_eq!(st.state.as_deref(), Some("MERGING"));
         assert_eq!(st.conflicts.len(), 1);
+        assert_eq!(st.conflicts[0].path, "notes.txt");
         resolve_conflict(&root, "notes.txt", true).unwrap();
         let st = load_status(&root).unwrap();
         assert!(st.conflicts.is_empty());
@@ -1621,6 +2007,330 @@ mod tests {
         let squashed = load_log(&root, 20).unwrap();
         assert_eq!(squashed.len(), 2, "a plus the squashed commit");
         assert!(squashed[0].subject.starts_with("b"));
+        assert!(load_status(&root).unwrap().is_clean());
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn reflog_undo_last_commit_and_restore_arbitrary_entry() {
+        let root = temp_repo("reflog-commit");
+        commit_file(&root, "a.txt", "a\n", "a");
+        let a = load_status(&root).unwrap().head_oid;
+        commit_file(&root, "b.txt", "b\n", "b");
+        let b = load_status(&root).unwrap().head_oid;
+        commit_file(&root, "c.txt", "c\n", "c");
+        let c = load_status(&root).unwrap().head_oid;
+
+        let entries = load_reflog(&root, 20).unwrap();
+        assert_eq!(entries[0].selector, "HEAD@{0}");
+        assert_eq!(entries[0].oid, c);
+        assert_eq!(entries[0].action, "commit");
+        assert!(entries[0].message.contains("commit: c"));
+        assert!(!entries[0].date.is_empty());
+        assert_eq!(entries[1].oid, b);
+
+        // Uncommitted work blocks history rewrites and is left untouched.
+        write_file(&root, "dirty.txt", "keep me\n");
+        let err = undo_last_operation(&root).unwrap_err();
+        assert!(err.contains("Commit or stash"), "{err}");
+        assert_eq!(load_status(&root).unwrap().head_oid, c);
+        assert_eq!(
+            fs::read_to_string(root.join("dirty.txt")).unwrap(),
+            "keep me\n"
+        );
+        fs::remove_file(root.join("dirty.txt")).unwrap();
+
+        let msg = undo_last_operation(&root).unwrap();
+        assert!(msg.contains("Undid last commit"), "{msg}");
+        assert_eq!(load_status(&root).unwrap().head_oid, b);
+        assert!(!root.join("c.txt").exists());
+        assert!(load_status(&root).unwrap().is_clean());
+
+        // Undoing the undo moves forward again through the reflog.
+        let entries = load_reflog(&root, 20).unwrap();
+        assert_eq!(entries[0].action, "reset");
+        let msg = undo_last_operation(&root).unwrap();
+        assert!(msg.contains("Undid last reset"), "{msg}");
+        assert_eq!(load_status(&root).unwrap().head_oid, c);
+        assert_eq!(fs::read_to_string(root.join("c.txt")).unwrap(), "c\n");
+
+        // Arbitrary reflog entries can be restored directly.
+        restore_reflog(&root, &a).unwrap();
+        assert_eq!(load_status(&root).unwrap().head_oid, a);
+        assert!(load_status(&root).unwrap().is_clean());
+        assert!(!root.join("b.txt").exists());
+        assert!(!root.join("c.txt").exists());
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn reflog_undo_rebase_returns_to_pre_rebase_tip() {
+        let root = temp_repo("reflog-rebase");
+        commit_file(&root, "a.txt", "a\n", "a");
+        let a = load_status(&root).unwrap().head_oid;
+        commit_file(&root, "b.txt", "b\n", "b");
+        let b = load_status(&root).unwrap().head_oid;
+        commit_file(&root, "c.txt", "c\n", "c");
+        let c = load_status(&root).unwrap().head_oid;
+
+        let message = "b reworded\n\nbody with 'quotes' and a \\ backslash\n";
+        rebase_interactive(
+            &root,
+            &a,
+            &[
+                (b.clone(), RebaseStep::Reword(Some(message.into()))),
+                (c.clone(), RebaseStep::Pick),
+            ],
+        )
+        .unwrap();
+        let head = load_status(&root).unwrap().head_oid;
+        assert_ne!(head, c, "rebase should rewrite the commits");
+        let log = load_log(&root, 20).unwrap();
+        let reworded = log.iter().find(|x| x.subject == "b reworded").unwrap();
+        let details = load_commit_details(&root, &reworded.oid).unwrap();
+        assert!(details.body.contains("'quotes'"), "{}", details.body);
+        assert!(details.body.contains('\\'), "{}", details.body);
+
+        // Rebase emits many intermediate reflog entries; undo must skip them.
+        let entries = load_reflog(&root, 30).unwrap();
+        assert_eq!(entries[0].action, "rebase");
+        assert!(entries[0].message.starts_with("rebase (finish):"));
+        let msg = undo_last_operation(&root).unwrap();
+        assert!(msg.contains("Undid last rebase"), "{msg}");
+        assert_eq!(load_status(&root).unwrap().head_oid, c);
+        let log = load_log(&root, 20).unwrap();
+        assert_eq!(log[0].subject, "c");
+        assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "b\n");
+        assert!(load_status(&root).unwrap().is_clean());
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn reflog_undo_checkout_switches_back_to_previous_branch() {
+        let root = temp_repo("reflog-checkout");
+        commit_file(&root, "a.txt", "a\n", "a");
+        create_branch(&root, "feature", None).unwrap();
+        git_stdout(&root, &["switch", "main"]).unwrap();
+        commit_file(&root, "b.txt", "b\n", "b");
+        let main_tip = load_status(&root).unwrap().head_oid;
+        git_stdout(&root, &["switch", "feature"]).unwrap();
+        assert_eq!(load_status(&root).unwrap().branch, "feature");
+
+        let entries = load_reflog(&root, 20).unwrap();
+        assert_eq!(entries[0].action, "checkout");
+        let plan = last_undo_plan(&entries).unwrap();
+        assert!(plan.is_checkout());
+        assert_eq!(plan.previous_ref.as_deref(), Some("main"));
+
+        let msg = undo_last_operation(&root).unwrap();
+        assert!(msg.contains("Switched back to branch main"), "{msg}");
+        let st = load_status(&root).unwrap();
+        assert_eq!(st.branch, "main");
+        assert_eq!(st.head_oid, main_tip);
+        assert!(st.is_clean());
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn interactive_rebase_rejects_dirty_tree_and_bad_plans() {
+        let root = temp_repo("rebase-guard");
+        commit_file(&root, "a.txt", "a\n", "a");
+        let a = load_status(&root).unwrap().head_oid;
+        commit_file(&root, "b.txt", "b\n", "b");
+        let b = load_status(&root).unwrap().head_oid;
+        commit_file(&root, "c.txt", "c\n", "c");
+        let c = load_status(&root).unwrap().head_oid;
+
+        write_file(&root, "dirty.txt", "x\n");
+        let err = rebase_interactive(
+            &root,
+            &a,
+            &[(b.clone(), RebaseStep::Pick), (c.clone(), RebaseStep::Pick)],
+        )
+        .unwrap_err();
+        assert!(err.contains("Commit or stash"), "{err}");
+        assert_eq!(load_status(&root).unwrap().head_oid, c);
+        fs::remove_file(root.join("dirty.txt")).unwrap();
+
+        let err = rebase_interactive(
+            &root,
+            &a,
+            &[
+                (b.clone(), RebaseStep::Squash),
+                (c.clone(), RebaseStep::Pick),
+            ],
+        )
+        .unwrap_err();
+        assert!(err.contains("first kept"), "{err}");
+
+        let err = rebase_interactive(&root, &a, &[(a.clone(), RebaseStep::Pick)]).unwrap_err();
+        assert!(err.contains("not part of"), "{err}");
+
+        let err = rebase_interactive(
+            &root,
+            &a,
+            &[(b.clone(), RebaseStep::Pick), (b, RebaseStep::Pick)],
+        )
+        .unwrap_err();
+        assert!(err.contains("more than once"), "{err}");
+        assert_eq!(load_status(&root).unwrap().head_oid, c);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn interactive_rebase_conflict_can_continue_and_apply_pending_reword() {
+        let root = temp_repo("rebase-conflict");
+        commit_file(&root, "x.txt", "base\n", "a");
+        let a = load_status(&root).unwrap().head_oid;
+        commit_file(&root, "x.txt", "b\n", "b");
+        let b = load_status(&root).unwrap().head_oid;
+        commit_file(&root, "x.txt", "c\n", "c");
+        let c = load_status(&root).unwrap().head_oid;
+
+        // Reordering these conflicting edits must stop for conflict resolution.
+        let err = rebase_interactive(
+            &root,
+            &a,
+            &[
+                (c, RebaseStep::Pick),
+                (b, RebaseStep::Reword(Some("b reworded\n".into()))),
+            ],
+        )
+        .unwrap_err();
+        assert!(!err.is_empty());
+        let st = load_status(&root).unwrap();
+        assert_eq!(st.state.as_deref(), Some("REBASING"));
+        assert!(!st.conflicts.is_empty());
+
+        // Resolve each conflict Git stops on; the reword `exec` step must
+        // survive in Git's copied todo after our temp dir has been removed.
+        for round in 0..6 {
+            let st = load_status(&root).unwrap();
+            if st.state.is_none() {
+                break;
+            }
+            assert_eq!(st.state.as_deref(), Some("REBASING"));
+            let conflicts: Vec<String> = st.conflicts.iter().map(|f| f.path.clone()).collect();
+            assert!(!conflicts.is_empty());
+            let body = format!("resolved-{round}\n");
+            for path in &conflicts {
+                write_file(&root, path, &body);
+            }
+            stage_paths(&root, &conflicts).unwrap();
+            let _ = continue_operation(&root, "REBASING");
+        }
+        let st = load_status(&root).unwrap();
+        assert_eq!(st.state, None);
+        assert!(st.is_clean());
+        let subjects: Vec<String> = load_log(&root, 20)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.subject)
+            .collect();
+        assert_eq!(subjects, vec!["b reworded", "c", "a"]);
+        assert_eq!(
+            fs::read_to_string(root.join("x.txt")).unwrap(),
+            "resolved-1\n"
+        );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn interactive_rebase_reword_does_not_amend_previous_commit_when_pick_is_empty() {
+        let root = temp_repo("rebase-empty-reword");
+        commit_file(&root, "x.txt", "base\n", "a");
+        let a = load_status(&root).unwrap().head_oid;
+        commit_file(&root, "x.txt", "b\n", "b");
+        let b = load_status(&root).unwrap().head_oid;
+        commit_file(&root, "x.txt", "c\n", "c");
+        let c = load_status(&root).unwrap().head_oid;
+
+        let _ = rebase_interactive(
+            &root,
+            &a,
+            &[
+                (c, RebaseStep::Pick),
+                (b, RebaseStep::Reword(Some("b reworded\n".into()))),
+            ],
+        );
+        assert_eq!(
+            load_status(&root).unwrap().state.as_deref(),
+            Some("REBASING")
+        );
+        for _ in 0..4 {
+            let st = load_status(&root).unwrap();
+            if st.state.is_none() {
+                break;
+            }
+            let conflicts: Vec<String> = st.conflicts.iter().map(|f| f.path.clone()).collect();
+            assert!(!conflicts.is_empty());
+            for path in &conflicts {
+                write_file(&root, path, "same\n");
+            }
+            stage_paths(&root, &conflicts).unwrap();
+            let _ = continue_operation(&root, "REBASING");
+        }
+        let st = load_status(&root).unwrap();
+        assert_eq!(st.state, None);
+        assert!(st.is_clean());
+        // `b` becomes empty after `c` is resolved to the same content, so Git
+        // drops it. The pending reword must not amend `c` instead.
+        let subjects: Vec<String> = load_log(&root, 20)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.subject)
+            .collect();
+        assert_eq!(subjects, vec!["c", "a"]);
+        assert_eq!(fs::read_to_string(root.join("x.txt")).unwrap(), "same\n");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn interactive_rebase_edit_stops_and_continue_finishes() {
+        let root = temp_repo("rebase-edit");
+        commit_file(&root, "a.txt", "a\n", "a");
+        let a = load_status(&root).unwrap().head_oid;
+        commit_file(&root, "b.txt", "b\n", "b");
+        let b = load_status(&root).unwrap().head_oid;
+        commit_file(&root, "c.txt", "c\n", "c");
+        let c = load_status(&root).unwrap().head_oid;
+
+        let msg =
+            rebase_interactive(&root, &a, &[(b, RebaseStep::Edit), (c, RebaseStep::Pick)]).unwrap();
+        assert!(msg.contains("stopped for edit"), "{msg}");
+        let st = load_status(&root).unwrap();
+        assert_eq!(st.state.as_deref(), Some("REBASING"));
+        assert!(st.is_clean());
+
+        continue_operation(&root, "REBASING").unwrap();
+        let st = load_status(&root).unwrap();
+        assert_eq!(st.state, None);
+        assert!(st.is_clean());
+        let subjects: Vec<String> = load_log(&root, 20)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.subject)
+            .collect();
+        assert_eq!(subjects, vec!["c", "b", "a"]);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn interactive_rebase_can_reorder_and_fixup_commits() {
+        let root = temp_repo("rebase-order");
+        commit_file(&root, "a.txt", "a\n", "a");
+        let a = load_status(&root).unwrap().head_oid;
+        commit_file(&root, "b.txt", "b\n", "b");
+        let b = load_status(&root).unwrap().head_oid;
+        commit_file(&root, "c.txt", "c\n", "c");
+        let c = load_status(&root).unwrap().head_oid;
+
+        rebase_interactive(&root, &a, &[(c, RebaseStep::Pick), (b, RebaseStep::Fixup)]).unwrap();
+        let log = load_log(&root, 20).unwrap();
+        assert_eq!(log.len(), 2, "a plus the combined commit");
+        assert!(log[0].subject.starts_with("c"));
+        assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "b\n");
+        assert_eq!(fs::read_to_string(root.join("c.txt")).unwrap(), "c\n");
         assert!(load_status(&root).unwrap().is_clean());
         fs::remove_dir_all(&root).ok();
     }

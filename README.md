@@ -14,6 +14,8 @@ GitCharm 原本是 VS Code 扩展；JetBrains 的独立 Git Client 在 2025 年 
 
 ![Interactive Rebase Plan](docs/screenshot-rebase.png)
 
+![Reflog / Undo](docs/screenshot-reflog.png)
+
 ### 已实现的核心工作流
 
 | 模块 | 能力 |
@@ -22,7 +24,8 @@ GitCharm 原本是 VS Code 扩展；JetBrains 的独立 Git Client 在 2025 年 
 | Diff 查看器 | Unified diff 解析、双列行号、hunk 头、增删行配色；未跟踪文件合成 diff；二进制 / 冲突文件处理；超长 diff 截断保护；任意 commit 文件 diff；Stash 整体 diff |
 | Change 操作 | 暂存/取消暂存单个文件；放弃未暂存修改或删除未跟踪文件（二次确认）；在系统默认编辑器打开；冲突文件 `Take Ours / Take Theirs` 并自动 stage |
 | Log | `uniform_list` 虚拟滚动；按 parent 计算的彩色 **commit graph**；branch / remote / tag 标签；文本 / 作者 / hash / ref 过滤；提交详情（作者、日期、SHA、body、文件列表）；Cherry-pick、Revert、Reset(Soft/Mixed/Hard)、Tag、Branch、Copy SHA |
-| Interactive Rebase | 选中一个 commit 作为 base，打开 **Rebase Plan**：逐条 Pick / Reword / Edit / Squash / Fixup / Drop，↑↓ 调整顺序；Reword 用弹窗输入新 message；通过临时 `GIT_SEQUENCE_EDITOR` 生成 todo；冲突后复用顶部 Continue；拒绝非 HEAD 祖先、含 merge 的线性范围，要求工作区干净 |
+| Interactive Rebase | 选中一个 commit 作为 base，打开 **Rebase Plan**：逐条 Pick / Reword / Edit / Squash / Fixup / Drop，↑↓ 调整顺序；Reword 用弹窗输入新 message；通过临时 `GIT_SEQUENCE_EDITOR` 生成 todo；冲突后复用顶部 Continue，Edit 停止后 Continue 继续；空 commit 被 Git 丢弃时不会误改前一个 commit；拒绝非 HEAD 祖先、含 merge 的线性范围，要求工作区干净 |
+| Reflog / Undo | 顶部 **Undo** 与 **Reflog** 标签页：查看 HEAD reflog 时间线；一键撤销最近一次操作（commit / rebase / reset / merge / cherry-pick / checkout 等），rebase 自动回到整个 rebase 开始前的 tip；任意历史条目 **Restore**（`git reset --hard`）；撤销 checkout 时切回原分支；要求工作区干净且没有进行中的 Git 操作 |
 | Branches | 本地 / 远端分支列表，HEAD、upstream、ahead/behind、gone 状态；Checkout（远端分支自动建立 tracking 本地分支）、Merge、Rebase、Rename、Delete（普通/强制）；New Branch from HEAD 或任意 commit |
 | Tags | 新建 lightweight tag、删除、通过 origin 推送 |
 | Stash | Stash Changes（包含 untracked，可写说明）、Apply / Pop / Drop、Stash diff 与逐文件预览 |
@@ -39,7 +42,7 @@ GitCharm 原本是 VS Code 扩展；JetBrains 的独立 Git Client 在 2025 年 
 这是一份**可用且完整的核心 Git 客户端**，但不是 GitCharm（约 7 万行 TS）或 JetBrains Git Client 的逐功能复刻。明确没有做的：
 
 - 逐 hunk / 逐行暂存，partial commit，changelists，拖拽分组；patch-based Shelf（目前用 Stash 实现同类目的）
-- Interactive Rebase 的拖拽排序（目前用 ↑↓）、rebase-merges / `--rebase-merges`、autosquash；reflog 时间机器 / 任意“Undo”
+- Interactive Rebase 的拖拽排序（目前用 ↑↓）、rebase-merges / `--rebase-merges`、autosquash
 - Worktrees、git notes、submodule 专项视图、file history / blame / annotations
 - Git profile 切换、受保护分支策略、commit message 模板 / gitmoji / AI 生成
 - PR 详情页（评论、review、CI）、创建 PR、Issues、GitLab/Bitbucket/Gitea/Azure DevOps
@@ -93,7 +96,7 @@ open "dist/GitCharm Desktop.app" --args "$PWD/demo/aurora-notes"
 ### 验证
 
 ```bash
-cargo test --lib                    # 11 个单元测试：状态解析、提交、分支/标签、stash、冲突、diff 解析、graph 布局、rebase 重排/改写/squash/drop
+cargo test --lib                    # 19 个单元测试：状态解析、提交、分支/标签、stash、冲突、diff 解析、graph 布局、rebase 重排/改写/squash/fixup/drop/edit/冲突继续、reflog undo
 cargo check --all-targets
 cargo build --release
 ```
@@ -103,7 +106,7 @@ cargo build --release
 ```bash
 cargo run --features screenshot --bin gitcharm-screenshot -- \
   demo/aurora-notes docs/screenshot-changes.png changes 1440 900
-# 标签页可选：changes | log | branches | stash | prs | settings | rebase
+# 标签页可选：changes | log | reflog | branches | stash | prs | settings | rebase
 
 # Rebase Plan 需要干净工作区：用这个沙盒（4 个线性提交）复现截图和自测
 bash scripts/make_rebase_sandbox.sh
@@ -113,7 +116,14 @@ cp -R demo/rebase-sandbox demo/rebase-selftest
 cargo run --features screenshot --bin gitcharm-screenshot -- --rebase-selftest demo/rebase-selftest
 ```
 
-本轮实际验证：`11 passed`；1440×900 的 Changes / Log / Branches / Stash / Settings / Rebase Plan 六张离屏 Metal 截图；`gitcharm-desktop` 真实窗口进程启动成功；
+Reflog 截图可直接用干净的 rebase 沙盒复现：
+
+```bash
+cargo run --features screenshot --bin gitcharm-screenshot -- \
+  demo/rebase-sandbox docs/screenshot-reflog.png reflog 1440 900
+```
+
+本轮实际验证：`cargo test --lib` 19 passed；`cargo check --all-targets --features screenshot` 通过；1440×900 的 Reflog 离屏 Metal 截图；
 `gitcharm-screenshot --rebase-selftest <repo>` 通过 HeadlessAppContext 走完整个应用层 rebase 任务（Pick + Reword + Squash + Drop），结果 HEAD 为改写后的 message、工作区干净、分支正确重新附着。
 `PRs` 标签页在未登录 `gh` 时会走错误提示分支，未连接真实 GitHub 账户验证。
 
@@ -124,7 +134,7 @@ src/
   main.rs        真实窗口入口（1440×900，最小 1080×680）
   lib.rs         库入口，使 screenshot/test harness 可以复用应用代码
   app.rs         状态、异步操作、Git 命令编排、快捷键 action、命令面板
-  git.rs         纯 `git` CLI 后端（porcelain v2、for-each-ref、diff、stash、gh pr）
+  git.rs         纯 `git` CLI 后端（porcelain v2、for-each-ref、diff、stash、gh pr、reflog undo、interactive rebase）
   diff.rs        unified diff 解析器、hunk/行号/增删统计、未跟踪文件合成 diff
   text_input.rs  基于 GPUI input 示例适配的单行编辑器（IME/选区/剪贴板）
   views.rs       全部 GPUI 视图渲染（约 4000 行）
@@ -155,4 +165,4 @@ docs/            真实离屏 Metal 截图
 
 ### 还差什么才会更接近“完整 JetBrains Git Client”
 
-如果要继续迭代，优先级建议：① interactive rebase + reflog undo；② hunk 级暂存 / changelist；③ PR 详情与多平台 forge；④ worktree、annotations/blame；⑤ Windows / Linux 构建验证。当前版本以“能完成日常工作、操作安全、界面可信”为目标，而不是把未验证的按钮堆出来。
+如果要继续迭代，优先级建议：① hunk 级暂存 / changelist；② PR 详情与多平台 forge；③ worktree、annotations/blame；④ Windows / Linux 构建验证。当前版本以“能完成日常工作、操作安全、界面可信”为目标，而不是把未验证的按钮堆出来。
