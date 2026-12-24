@@ -1,0 +1,8 @@
+/target
+/demo
+/dist
+*.log
+/docs/.state.json
+/.swift-cache
+.DS_Store
+*.swp
