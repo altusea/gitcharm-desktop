@@ -1,0 +1,8 @@
+Source: https://github.com/microsoft/edit
+Ref: v2.1.0
+Tree: c1c3a5437206fd9a929274532968cfd31455386f
+Files: crates/lsh/definitions/*.lsh, README.md, LICENSE
+
+Synced by scripts/sync_edit_highlights.py. Do not edit these files by
+hand — run the script instead. The rules are licensed under the MIT
+License (see LICENSE).

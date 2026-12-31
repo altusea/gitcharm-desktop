@@ -12,6 +12,7 @@ use crate::app::{GitCharmApp, Tab};
 fn parse_tab(s: &str) -> Option<Tab> {
     match s.to_lowercase().as_str() {
         "changes" => Some(Tab::Changes),
+        "files" => Some(Tab::Files),
         "log" => Some(Tab::Log),
         "reflog" => Some(Tab::Reflog),
         "branches" => Some(Tab::Branches),
@@ -64,12 +65,22 @@ pub fn capture(repo: &Path, out: &Path, tab: &str, width: f32, height: f32) -> R
             .map_err(|e| format!("could not open rebase plan: {e:#}"))?;
         cx.run_until_parked();
     } else if let Some(tab) = parse_tab(tab) {
-        if tab != Tab::Changes {
-            handle
-                .update(&mut cx, |app, _window, cx| app.select_tab(tab, cx))
-                .map_err(|e| format!("could not select tab: {e:#}"))?;
-            cx.run_until_parked();
-        }
+        handle
+            .update(&mut cx, |app, _window, cx| {
+                if tab != Tab::Changes {
+                    app.select_tab(tab, cx);
+                }
+                // File-reader screenshots should show source, not the first
+                // (often dotfile/plaintext) entry in the repository.
+                if tab == Tab::Files {
+                    if let Some(path) = app.repo_files.iter().find(|p| p.ends_with(".rs")).cloned()
+                    {
+                        app.open_file_in_reader(path, cx);
+                    }
+                }
+            })
+            .map_err(|e| format!("could not select tab: {e:#}"))?;
+        cx.run_until_parked();
     }
 
     let image = cx
@@ -102,7 +113,7 @@ pub fn main() {
     }
     if args.len() < 2 {
         eprintln!(
-            "usage: gitcharm-screenshot <repository> <output.png> [changes|log|reflog|branches|stash|prs|settings|rebase] [width] [height]"
+            "usage: gitcharm-screenshot <repository> <output.png> [changes|files|log|reflog|branches|stash|prs|settings|rebase] [width] [height]"
         );
         std::process::exit(2);
     }

@@ -34,6 +34,26 @@ pub const DIFF_DEL_GUTTER: u32 = 0x4A2E30;
 pub const DIFF_HUNK_BG: u32 = 0x24324D;
 pub const DIFF_CONTEXT_NO: u32 = 0x5C616B;
 
+// Reader / syntax-highlighting palette (JetBrains New UI dark).
+pub const SYN_KEYWORD: u32 = 0xCF8E6D;
+pub const SYN_STRING: u32 = 0x6AAB73;
+pub const SYN_COMMENT: u32 = 0x7A7E85;
+pub const SYN_NUMBER: u32 = 0x2AACB8;
+pub const SYN_FUNCTION: u32 = 0x56A8F5;
+pub const SYN_TYPE: u32 = 0x3FB4C6;
+pub const SYN_CONSTANT: u32 = 0xC77DBB;
+pub const SYN_VARIABLE: u32 = 0xCF8E6D;
+pub const SYN_PROPERTY: u32 = 0x9876AA;
+pub const SYN_TAG: u32 = 0xE8BF6A;
+pub const SYN_ATTRIBUTE: u32 = 0xD6AE6C;
+pub const SYN_OPERATOR: u32 = 0xB4B8BF;
+pub const SYN_PUNCTUATION: u32 = 0x9DA0A8;
+pub const SYN_HEADING: u32 = 0x56A8F5;
+pub const SYN_LINK: u32 = 0x3FB4C6;
+pub const SYN_EMPHASIS: u32 = 0xDFE1E5;
+pub const SYN_MARKER: u32 = 0xE08A4F;
+pub const SYN_CODE: u32 = 0x6AAB73;
+
 pub const LANE_COLORS: [u32; 7] = [
     0x548AF7, 0xE08A4F, 0x3FB4C6, 0xB07CE8, 0x6AAB73, 0xD6AE6C, 0xE06C75,
 ];

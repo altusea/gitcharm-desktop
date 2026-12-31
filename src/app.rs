@@ -11,6 +11,7 @@ use crate::git::{
     self, BranchInfo, CommitDetails, GResult, LogCommit, PullRequestInfo, ReflogEntry, RepoStatus,
     StashInfo, TagInfo,
 };
+use crate::reader::{self, OpenFile};
 use crate::state::{self, PersistedState};
 use crate::text_input::TextInput;
 
@@ -68,6 +69,7 @@ impl PaletteCmd {
     pub(crate) fn label(self) -> &'static str {
         match self {
             PaletteCmd::GoTab(Tab::Changes) => "Go to: Changes",
+            PaletteCmd::GoTab(Tab::Files) => "Go to: Files",
             PaletteCmd::GoTab(Tab::Log) => "Go to: Log",
             PaletteCmd::GoTab(Tab::Reflog) => "Go to: Reflog",
             PaletteCmd::GoTab(Tab::Branches) => "Go to: Branches",
@@ -93,6 +95,7 @@ impl PaletteCmd {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Tab {
     Changes,
+    Files,
     Log,
     Reflog,
     Branches,
@@ -102,8 +105,9 @@ pub(crate) enum Tab {
 }
 
 impl Tab {
-    pub(crate) const ALL: [Tab; 7] = [
+    pub(crate) const ALL: [Tab; 8] = [
         Tab::Changes,
+        Tab::Files,
         Tab::Log,
         Tab::Reflog,
         Tab::Branches,
@@ -115,6 +119,7 @@ impl Tab {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Tab::Changes => "Changes",
+            Tab::Files => "Files",
             Tab::Log => "Log",
             Tab::Reflog => "Reflog",
             Tab::Branches => "Branches",
@@ -127,6 +132,7 @@ impl Tab {
     pub(crate) fn glyph(self) -> &'static str {
         match self {
             Tab::Changes => "◆",
+            Tab::Files => "▤",
             Tab::Log => "≡",
             Tab::Reflog => "↺",
             Tab::Branches => "⑂",
@@ -256,6 +262,12 @@ pub struct GitCharmApp {
     pub(crate) diff_files: Vec<FileDiff>,
     pub(crate) diff_error: Option<String>,
     pub(crate) tab: Tab,
+    pub(crate) repo_files: Vec<String>,
+    pub(crate) file_filter: Entity<TextInput>,
+    pub(crate) selected_file: Option<String>,
+    pub(crate) open_file: Option<OpenFile>,
+    pub(crate) open_file_error: Option<String>,
+    pub(crate) file_scroll: ScrollHandle,
     pub(crate) filter: Entity<TextInput>,
     pub(crate) commit_summary: Entity<TextInput>,
     pub(crate) commit_description: Entity<TextInput>,
@@ -280,6 +292,7 @@ impl GitCharmApp {
     pub fn new(cx: &mut Context<Self>, cli_repos: Vec<PathBuf>) -> Self {
         let persisted = state::load_state();
         let filter = cx.new(|cx| TextInput::new("Filter commits, authors or refs…", cx));
+        let file_filter = cx.new(|cx| TextInput::new("Filter files by path…", cx));
         let commit_summary = cx.new(|cx| TextInput::new("Commit message", cx));
         let commit_description = cx.new(|cx| TextInput::new("Description (optional)", cx));
         let palette_query = cx.new(|cx| TextInput::new("Type a command…", cx));
@@ -303,6 +316,12 @@ impl GitCharmApp {
             diff_files: Vec::new(),
             diff_error: None,
             tab: Tab::Changes,
+            repo_files: Vec::new(),
+            file_filter,
+            selected_file: None,
+            open_file: None,
+            open_file_error: None,
+            file_scroll: ScrollHandle::new(),
             filter,
             commit_summary,
             commit_description,
@@ -325,9 +344,11 @@ impl GitCharmApp {
 
         let subs = {
             let filter = this.filter.clone();
+            let file_filter = this.file_filter.clone();
             let palette = this.palette_query.clone();
             vec![
                 cx.observe(&filter, |_this, _input, cx| cx.notify()),
+                cx.observe(&file_filter, |_this, _input, cx| cx.notify()),
                 cx.observe(&palette, |_this, _input, cx| cx.notify()),
             ]
         };
@@ -408,7 +429,7 @@ impl GitCharmApp {
                 self.persisted.recent_repos.truncate(12);
                 self.persisted.last_repo = Some(path_str);
                 self.remember_state();
-                self.reset_repo_view();
+                self.reset_repo_view(cx);
                 self.reload(cx);
                 true
             }
@@ -428,11 +449,11 @@ impl GitCharmApp {
             self.persisted.last_repo = Some(root.display().to_string());
             self.remember_state();
         }
-        self.reset_repo_view();
+        self.reset_repo_view(cx);
         self.reload(cx);
     }
 
-    pub(crate) fn reset_repo_view(&mut self) {
+    pub(crate) fn reset_repo_view(&mut self, cx: &mut Context<Self>) {
         self.status = RepoStatus::default();
         self.local_branches.clear();
         self.remote_branches.clear();
@@ -448,6 +469,13 @@ impl GitCharmApp {
         self.diff_selection = None;
         self.diff_files.clear();
         self.diff_error = None;
+        self.repo_files.clear();
+        self.selected_file = None;
+        self.open_file = None;
+        self.open_file_error = None;
+        self.file_scroll.set_offset(Point::new(px(0.), px(0.)));
+        self.file_filter
+            .update(cx, |input, cx| input.clear_without_window(cx));
         self.amend = false;
         self.prs = None;
         self.pr_error = None;
@@ -490,6 +518,23 @@ impl GitCharmApp {
         self.tags = git::load_tags(&root).unwrap_or_default();
         self.stashes = git::load_stashes(&root).unwrap_or_default();
         self.remotes = git::load_remotes(&root).unwrap_or_default();
+        match git::load_repo_files(&root) {
+            Ok(files) => self.repo_files = files,
+            Err(e) => {
+                self.repo_files.clear();
+                warnings.push(format!("files: {e}"));
+            }
+        }
+        if let Some(selected) = &self.selected_file {
+            if !self.repo_files.iter().any(|f| f == selected) {
+                self.selected_file = None;
+                self.open_file = None;
+                self.open_file_error = None;
+            }
+        }
+        if self.selected_file.is_some() {
+            self.reload_open_file();
+        }
 
         // Validate the selected commit after the log was refreshed.
         if let Some(oid) = self.selected_commit.clone() {
@@ -546,6 +591,12 @@ impl GitCharmApp {
                             self.details = Some(d);
                         }
                     }
+                }
+            }
+            Tab::Files => {
+                if self.selected_file.is_none() {
+                    self.selected_file = self.repo_files.first().cloned();
+                    self.reload_open_file();
                 }
             }
             Tab::Stash => {
@@ -728,6 +779,41 @@ impl GitCharmApp {
         self.diff_selection = Some(sel);
         self.reload_diff();
         cx.notify();
+    }
+
+    pub(crate) fn select_file(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.selected_file.as_deref() != Some(path.as_str()) {
+            self.file_scroll.set_offset(Point::new(px(0.), px(0.)));
+        }
+        self.selected_file = Some(path);
+        self.reload_open_file();
+        cx.notify();
+    }
+
+    /// Jump from a diff/change row to the read-only file reader.
+    pub(crate) fn open_file_in_reader(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.selected_file.as_deref() != Some(path.as_str()) {
+            self.file_scroll.set_offset(Point::new(px(0.), px(0.)));
+        }
+        self.selected_file = Some(path);
+        self.reload_open_file();
+        self.select_tab(Tab::Files, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn reload_open_file(&mut self) {
+        self.open_file = None;
+        self.open_file_error = None;
+        let Some(path) = self.selected_file.clone() else {
+            return;
+        };
+        let Some(root) = self.active_root() else {
+            return;
+        };
+        match reader::read_file(&root, &path) {
+            Ok(file) => self.open_file = Some(file),
+            Err(e) => self.open_file_error = Some(e),
+        }
     }
 
     pub(crate) fn select_commit_by_oid(&mut self, oid: String, cx: &mut Context<Self>) {
@@ -1967,6 +2053,7 @@ impl GitCharmApp {
     pub(crate) fn all_palette_commands() -> Vec<PaletteCmd> {
         vec![
             PaletteCmd::GoTab(Tab::Changes),
+            PaletteCmd::GoTab(Tab::Files),
             PaletteCmd::GoTab(Tab::Log),
             PaletteCmd::GoTab(Tab::Reflog),
             PaletteCmd::GoTab(Tab::Branches),

@@ -9,6 +9,7 @@ use gpui::*;
 use crate::diff::{DiffLine, FileDiff, LineKind};
 use crate::git;
 use crate::git::{BranchInfo, FileChange, PullRequestInfo};
+use crate::highlight::{Span, TokenKind};
 use crate::state;
 use crate::theme;
 
@@ -624,6 +625,7 @@ impl GitCharmApp {
             let active = self.tab == tab;
             let count = match tab {
                 Tab::Changes => self.status.change_count(),
+                Tab::Files => self.repo_files.len(),
                 Tab::Stash => self.stashes.len(),
                 Tab::PullRequests => self.prs.as_ref().map(|p| p.len()).unwrap_or(0),
                 _ => 0,
@@ -1256,6 +1258,98 @@ fn stat_card(label: &str, value: String, sub: String) -> AnyElement {
         .into_any_element()
 }
 
+fn token_color(kind: TokenKind) -> u32 {
+    match kind {
+        TokenKind::Text => theme::TEXT,
+        TokenKind::Keyword => theme::SYN_KEYWORD,
+        TokenKind::Type => theme::SYN_TYPE,
+        TokenKind::Constant => theme::SYN_CONSTANT,
+        TokenKind::Variable => theme::SYN_VARIABLE,
+        TokenKind::String => theme::SYN_STRING,
+        TokenKind::Number => theme::SYN_NUMBER,
+        TokenKind::Comment => theme::SYN_COMMENT,
+        TokenKind::Function => theme::SYN_FUNCTION,
+        TokenKind::Property => theme::SYN_PROPERTY,
+        TokenKind::Tag => theme::SYN_TAG,
+        TokenKind::Attribute => theme::SYN_ATTRIBUTE,
+        TokenKind::Operator => theme::SYN_OPERATOR,
+        TokenKind::Punctuation => theme::SYN_PUNCTUATION,
+        TokenKind::Heading => theme::SYN_HEADING,
+        TokenKind::Link => theme::SYN_LINK,
+        TokenKind::Emphasis => theme::SYN_EMPHASIS,
+        TokenKind::Marker => theme::SYN_MARKER,
+        TokenKind::Code => theme::SYN_CODE,
+        TokenKind::Added => theme::GREEN,
+        TokenKind::Removed => theme::RED,
+        TokenKind::Header => theme::SYN_HEADING,
+    }
+}
+
+fn token_is_bold(kind: TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::Heading | TokenKind::Emphasis | TokenKind::Keyword | TokenKind::Header
+    )
+}
+
+fn token_is_italic(kind: TokenKind) -> bool {
+    matches!(kind, TokenKind::Comment | TokenKind::Emphasis)
+}
+
+fn format_file_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn reader_line_row(line_no: usize, spans: &[Span], gutter_w: f32, content_w: f32) -> AnyElement {
+    let mut code = div()
+        .flex()
+        .items_start()
+        .flex_1()
+        .min_w_0()
+        .whitespace_nowrap()
+        .font_family("Menlo")
+        .text_size(px(12.));
+    for span in spans {
+        let mut el = div()
+            .flex_shrink_0()
+            .text_color(rgb(token_color(span.kind)))
+            .child(span.text.clone());
+        if token_is_bold(span.kind) {
+            el = el.font_weight(FontWeight::BOLD);
+        }
+        if token_is_italic(span.kind) {
+            el = el.italic();
+        }
+        code = code.child(el);
+    }
+    div()
+        .flex()
+        .items_start()
+        .w_full()
+        .min_w(px(content_w))
+        .min_h(px(20.))
+        .font_family("Menlo")
+        .text_size(px(12.))
+        .child(
+            div()
+                .w(px(gutter_w))
+                .flex_shrink_0()
+                .pr(px(10.))
+                .text_right()
+                .text_size(px(10.5))
+                .text_color(rgb(theme::DIFF_CONTEXT_NO))
+                .child(line_no.to_string()),
+        )
+        .child(code)
+        .into_any_element()
+}
+
 fn diff_line_row(line: &DiffLine) -> AnyElement {
     let (bg, marker, marker_color) = match line.kind {
         LineKind::Add => (theme::DIFF_ADD_BG, "+", theme::GREEN),
@@ -1486,12 +1580,24 @@ impl GitCharmApp {
             _ => {}
         }
 
-        if let Some((path, _untracked)) = path_for_open {
-            head = head.child(btn_small("diff-open", "Open", BtnKind::Ghost).on_click(
-                cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                    this.open_with_default_app(path.clone(), cx)
-                }),
-            ));
+        if let Some((path, _untracked)) = &path_for_open {
+            let read_path = path.clone();
+            let open_path = path.clone();
+            head = head
+                .child(
+                    btn_small("diff-read", "Read", BtnKind::Ghost).on_click(cx.listener(
+                        move |this, _: &ClickEvent, _w, cx| {
+                            this.open_file_in_reader(read_path.clone(), cx)
+                        },
+                    )),
+                )
+                .child(
+                    btn_small("diff-open", "Open", BtnKind::Ghost).on_click(cx.listener(
+                        move |this, _: &ClickEvent, _w, cx| {
+                            this.open_with_default_app(open_path.clone(), cx)
+                        },
+                    )),
+                );
         }
 
         head.into_any_element()
@@ -1971,6 +2077,386 @@ fn graph_rail(row: &GraphRow, row_h: f32) -> AnyElement {
 }
 
 impl GitCharmApp {
+    fn render_files_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let query = self.file_filter.read(cx).content().trim().to_lowercase();
+        let indices: Vec<usize> = self
+            .repo_files
+            .iter()
+            .enumerate()
+            .filter(|(_, path)| query.is_empty() || path.to_lowercase().contains(&query))
+            .map(|(i, _)| i)
+            .collect();
+        let count = indices.len();
+        let total = self.repo_files.len();
+        let list_entity = cx.entity();
+        let list_indices = indices.clone();
+        let list = uniform_list("file-list", count, move |range, _window, cx| {
+            let app = list_entity.read(cx);
+            range
+                .map(|i| app.render_file_row(&list_entity, list_indices[i], i))
+                .collect::<Vec<_>>()
+        })
+        .flex_1()
+        .min_h_0();
+
+        let left = div()
+            .w(px(310.))
+            .flex_shrink_0()
+            .min_h_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .border_r_1()
+            .border_color(rgb(theme::BORDER_SOFT))
+            .child(
+                div()
+                    .px(px(12.))
+                    .pt(px(10.))
+                    .pb(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .flex_shrink_0()
+                    .child(div().flex_1().child(self.file_filter.clone()))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(theme::TEXT_DIM))
+                            .whitespace_nowrap()
+                            .child(if count == total {
+                                format!("{total} files")
+                            } else {
+                                format!("{count} / {total}")
+                            }),
+                    ),
+            )
+            .child(list);
+
+        div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(left)
+            .child(self.render_file_content(cx))
+            .into_any_element()
+    }
+
+    fn render_file_row(
+        &self,
+        entity: &Entity<Self>,
+        global_index: usize,
+        display_index: usize,
+    ) -> AnyElement {
+        let Some(path) = self.repo_files.get(global_index) else {
+            return div().into_any_element();
+        };
+        let selected = self.selected_file.as_deref() == Some(path.as_str());
+        let (name, dir) = split_path(path);
+        let status = self
+            .status
+            .conflicts
+            .iter()
+            .find(|c| &c.path == path)
+            .or_else(|| self.status.staged.iter().find(|c| &c.path == path))
+            .or_else(|| self.status.unstaged.iter().find(|c| &c.path == path));
+        let entity_clone = entity.clone();
+        let path_for_click = path.clone();
+        let mut row = div()
+            .id(format!("file-row-{global_index}-{display_index}"))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .h(px(40.))
+            .flex_shrink_0()
+            .w_full()
+            .px(px(10.))
+            .bg(rgb(if selected {
+                theme::BG_SELECTED_SOFT
+            } else {
+                theme::BG_APP
+            }))
+            .border_b_1()
+            .border_color(rgb(theme::BORDER_SOFT))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(theme::BG_HOVER)))
+            .on_click(move |_: &ClickEvent, _window, cx: &mut App| {
+                entity_clone.update(cx, |this, cx| {
+                    this.select_file(path_for_click.clone(), cx);
+                });
+            })
+            .child(
+                div()
+                    .w(px(12.))
+                    .flex_shrink_0()
+                    .text_size(px(10.))
+                    .text_color(rgb(theme::TEXT_DIM))
+                    .child(if selected { "▸" } else { "·" }),
+            );
+        if let Some(change) = status {
+            let ch = change.display_status();
+            row = row.child(
+                div()
+                    .w(px(10.))
+                    .flex_shrink_0()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(status_color(ch)))
+                    .child(ch.to_string()),
+            );
+        }
+        row.child(
+            div()
+                .flex()
+                .flex_col()
+                .justify_center()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(theme::TEXT))
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(name),
+                )
+                .when(!dir.is_empty(), |s| {
+                    s.child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(rgb(theme::TEXT_DIM))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(dir),
+                    )
+                }),
+        )
+        .into_any_element()
+    }
+
+    fn render_file_content(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(err) = self.open_file_error.clone() {
+            return div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .p(px(24.))
+                .text_size(px(12.))
+                .text_color(rgb(theme::RED))
+                .child(div().text_size(px(22.)).child("✕"))
+                .child(clip_chars(&err, 800))
+                .into_any_element();
+        }
+        let Some(file) = self.open_file.as_ref() else {
+            return div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .text_size(px(12.))
+                .text_color(rgb(theme::TEXT_MUTED))
+                .child(
+                    div()
+                        .text_size(px(24.))
+                        .text_color(rgb(theme::TEXT_DIM))
+                        .child("▤"),
+                )
+                .child(if self.repo_files.is_empty() {
+                    "No files in this repository"
+                } else {
+                    "Select a file to read it"
+                })
+                .into_any_element();
+        };
+
+        let path = file.path.clone();
+        let (name, dir) = split_path(&path);
+        let language = file.language.label();
+        let open_path = path.clone();
+        let head = div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .px(px(16.))
+            .pt(px(11.))
+            .pb(px(10.))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(rgb(theme::BORDER_SOFT))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(22.))
+                    .h(px(22.))
+                    .rounded(px(4.))
+                    .bg(rgb(theme::BG_HOVER))
+                    .text_color(rgb(theme::ACCENT))
+                    .text_size(px(11.))
+                    .child("▤"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .whitespace_nowrap()
+                                    .child(name),
+                            )
+                            .when(!dir.is_empty(), |s| {
+                                s.child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(theme::TEXT_DIM))
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .child(dir),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .text_size(px(11.))
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(chip(language, theme::BG_HOVER, theme::TEXT_MUTED))
+                            .child(format!("{} lines", file.total_lines))
+                            .child(format_file_size(file.bytes))
+                            .when(file.truncated, |s| {
+                                s.child(chip("truncated", theme::YELLOW_BG, theme::YELLOW))
+                            })
+                            .when(file.binary, |s| {
+                                s.child(chip("binary", theme::RED_BG, theme::RED))
+                            }),
+                    ),
+            )
+            .child(
+                btn_small("reader-reload", "Reload", BtnKind::Ghost).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _w, cx| {
+                        this.reload_open_file();
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                btn_small("reader-open-external", "Open", BtnKind::Ghost).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _w, cx| {
+                        this.open_with_default_app(open_path.clone(), cx)
+                    },
+                )),
+            );
+
+        let body = if file.binary {
+            div()
+                .flex()
+                .flex_1()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .text_size(px(12.))
+                .text_color(rgb(theme::TEXT_MUTED))
+                .child(
+                    div()
+                        .text_size(px(24.))
+                        .text_color(rgb(theme::TEXT_DIM))
+                        .child("▣"),
+                )
+                .child("Binary file — no text preview available")
+                .into_any_element()
+        } else if file.lines.is_empty() {
+            div()
+                .flex()
+                .flex_1()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.))
+                .text_color(rgb(theme::TEXT_MUTED))
+                .child("Empty file")
+                .into_any_element()
+        } else {
+            let digits = file.lines.len().to_string().len().max(3);
+            let gutter_w = 16.0 + digits as f32 * 7.6;
+            let content_w = ((file.max_chars as f32 + 4.0) * 7.25 + gutter_w).max(200.0);
+            let mut rows: Vec<AnyElement> = Vec::with_capacity(file.lines.len() + 2);
+            for (i, spans) in file.lines.iter().enumerate() {
+                rows.push(reader_line_row(i + 1, spans, gutter_w, content_w));
+            }
+            if file.truncated {
+                let msg = if file.lines.len() < file.total_lines {
+                    format!(
+                        "Showing the first {} of {} lines — open the file externally for the rest.",
+                        file.lines.len(),
+                        file.total_lines
+                    )
+                } else {
+                    format!(
+                        "File is larger than the reader limit — showing the first {} lines.",
+                        file.lines.len()
+                    )
+                };
+                rows.push(
+                    div()
+                        .px(px(14.))
+                        .py(px(10.))
+                        .mx(px(12.))
+                        .my(px(8.))
+                        .rounded(px(5.))
+                        .bg(rgb(theme::BG_PANEL))
+                        .text_size(px(11.))
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child(msg)
+                        .into_any_element(),
+                );
+            }
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .id("reader-scroll")
+                .overflow_scroll()
+                .child(div().flex().flex_col().pb(px(40.)).children(rows))
+                .into_any_element()
+        };
+
+        div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(head)
+            .child(body)
+            .into_any_element()
+    }
+
     fn render_log_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let query = self.filter.read(cx).content().trim().to_lowercase();
         let indices: Vec<usize> = self
@@ -4239,6 +4725,7 @@ impl GitCharmApp {
     fn render_current_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
         match self.tab {
             Tab::Changes => self.render_changes_view(cx),
+            Tab::Files => self.render_files_view(cx),
             Tab::Log => self.render_log_view(cx),
             Tab::Reflog => self.render_reflog_view(cx),
             Tab::Branches => self.render_branches_view(cx),

@@ -1870,6 +1870,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "image",
+ "lsh",
  "serde",
  "serde_json",
  "unicode-segmentation",
@@ -3078,6 +3079,12 @@ checksum = "0fae87c125b03c1d2c0150c90365d7d6bcc53fb73a9acaef207d2d065860f062"
 dependencies = [
  "imgref",
 ]
+
+[[package]]
+name = "lsh"
+version = "0.1.0-alpha.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8fc487ae1487a67f24a200cce33e9b7bd01676ad4a06e17ebe471d3d848b6bc0"
 
 [[package]]
 name = "lyon_geom"

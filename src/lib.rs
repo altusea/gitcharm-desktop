@@ -5,6 +5,8 @@
 pub mod app;
 pub mod diff;
 pub mod git;
+pub mod highlight;
+pub mod reader;
 pub mod state;
 pub mod text_input;
 pub mod theme;

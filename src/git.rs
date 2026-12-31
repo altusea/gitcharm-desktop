@@ -506,6 +506,31 @@ pub fn load_status(root: &Path) -> GResult<RepoStatus> {
     Ok(st)
 }
 
+/// List files a reader can open: tracked files plus untracked files that are not
+/// ignored, excluding anything that is not currently a file in the working tree
+/// (deleted files, submodules and directories). Results are sorted and unique.
+pub fn load_repo_files(root: &Path) -> GResult<Vec<String>> {
+    let out = git_stdout_exact(
+        root,
+        &[
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ],
+    )?;
+    let mut files: Vec<String> = out
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .filter(|p| root.join(p).is_file())
+        .map(str::to_string)
+        .collect();
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
 pub fn head_exists(root: &Path) -> bool {
     run_git(root, &["rev-parse", "--verify", "--quiet", "HEAD"])
         .map(|o| o.status.success())
@@ -1828,6 +1853,29 @@ mod tests {
         assert_eq!(st.branch, "main");
         assert!(st.is_clean());
         assert!(load_log(&root, 10).unwrap().is_empty());
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn repo_files_lists_tracked_and_untracked_but_not_ignored() {
+        let root = temp_repo("files");
+        write_file(&root, ".gitignore", "*.log\n");
+        commit_file(&root, ".gitignore", "*.log\n", "ignore logs");
+        commit_file(&root, "src/lib.rs", "pub fn hi() {}\n", "first");
+        write_file(&root, "notes/new.md", "untracked\n");
+        write_file(&root, "debug.log", "ignored\n");
+        write_file(&root, "removed.txt", "gone\n");
+        commit_file(&root, "removed.txt", "gone\n", "add removed");
+        fs::remove_file(root.join("removed.txt")).unwrap();
+
+        let files = load_repo_files(&root).unwrap();
+        assert!(files.contains(&"src/lib.rs".to_string()));
+        assert!(files.contains(&"notes/new.md".to_string()));
+        assert!(!files.contains(&"debug.log".to_string()));
+        assert!(!files.contains(&"removed.txt".to_string()));
+        let mut sorted = files.clone();
+        sorted.sort();
+        assert_eq!(files, sorted);
         fs::remove_dir_all(&root).ok();
     }
 
